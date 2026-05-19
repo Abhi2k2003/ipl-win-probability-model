@@ -1,0 +1,493 @@
+---
+title: "Untitled"
+format: html
+editor: visual
+editor_options: 
+  chunk_output_type: console
+---
+
+```{r}
+library(dplyr)
+library(ggplot2)
+library(tidyr)
+library(tidyverse)
+library(car)
+
+# ------------------------------
+# 1. Load Data
+# ------------------------------
+df <- read.csv("ipl_2026_deliveries.csv")
+
+## Step 1 — Create Total Runs Per Ball
+
+df <- df %>%
+  mutate(total_runs = runs_of_bat + extras)
+
+## Step 2 — Create Wicket Variable
+
+df <- df %>%
+  mutate(
+    wicket = ifelse(is.na(wicket_type), 0, 1)
+  )
+
+## Step 3 — Separate First and Second Innings
+
+first_innings <- df %>%
+  filter(innings == 1)
+
+second_innings <- df %>%
+  filter(innings == 2)
+
+## Step 4 — Calculate First Innings Total
+
+first_innings_score <- first_innings %>%
+  group_by(match_id) %>%
+  summarise(
+    first_innings_total = sum(total_runs)
+  )
+
+## Step 5 — Join Target Into Second Innings
+
+second_innings <- second_innings %>%
+  left_join(first_innings_score,
+            by = "match_id")
+
+## Step 6 — Create Ball Number
+
+second_innings <- second_innings %>%
+  group_by(match_id) %>%
+  mutate(
+    ball_number = row_number()
+  )
+
+## Step 7 — Calculate Match State Variables
+
+second_innings <- second_innings %>%
+  group_by(match_id) %>%
+  mutate(
+
+    current_score = cumsum(total_runs),
+
+    wickets_fallen = cumsum(wicket),
+
+    balls_bowled = ball_number,
+
+    balls_left = 120 - balls_bowled,
+
+    target = first_innings_total + 1,
+
+    runs_left = target - current_score,
+
+    wickets_left = 10 - wickets_fallen,
+
+    current_rr = current_score / (balls_bowled / 6),
+
+    required_rr = (runs_left * 6) / balls_left
+  )
+
+## Step 8 — Remove Impossible Rows
+
+second_innings <- second_innings %>%
+  filter(
+    balls_left > 0,
+    runs_left >= 0
+  )
+
+## Step 9 — Create Match Result Variable
+
+## Need: 1 = chasing team won , 0 = chasing team lost
+
+match_result <- second_innings %>%
+  group_by(match_id) %>%
+  summarise(
+    final_score = max(current_score),
+    target = max(target),
+    chasing_win = ifelse(final_score >= target, 1, 0)
+  )
+
+second_innings <- second_innings %>%
+  left_join(
+    match_result %>%
+      select(match_id, chasing_win),
+    by = "match_id"
+  )
+
+model <- glm(
+  chasing_win ~
+    required_rr +
+    wickets_left +
+    current_rr,
+
+  family = binomial,
+
+  data = second_innings
+)
+
+summary(model)
+
+vif(model)
+
+X <- model.matrix(model)[, -1]
+
+kappa(X)
+
+second_innings$win_probability <- predict(
+  model,
+  type = "response"
+)
+
+match_example <- second_innings %>%
+  filter(match_id == 202605)
+
+ggplot(
+  match_example,
+  aes(
+    x = ball_number,
+    y = win_probability
+  )
+) +
+
+  geom_line(linewidth = 1) +
+
+  ylim(0, 1) +
+
+  labs(
+    title = "IPL Match Win Probability",
+    x = "Ball Number",
+    y = "Win Probability"
+  ) +
+
+  theme_minimal()
+
+# -------------------------------------------
+
+library(ggplot2)
+
+match_example <- second_innings %>%
+  filter(match_id == "202605")
+
+ggplot(match_example,
+       aes(ball_number,
+           win_probability)) +
+
+  geom_line() +
+
+  labs(
+    title = "Win Probability Curve",
+    x = "Ball Number",
+    y = "Win Probability"
+  )
+
+glimpse(second_innings)
+
+summary(second_innings)
+
+# ------------------------------
+
+library(pROC)
+
+roc_obj <- roc(
+  second_innings$chasing_win,
+  second_innings$win_probability
+)
+
+plot(roc_obj)
+
+auc(roc_obj)
+
+second_innings$predicted_class <- ifelse(
+  second_innings$win_probability > 0.5,
+  1,
+  0
+)
+
+library(caret)
+
+confusionMatrix(
+  factor(second_innings$predicted_class),
+  factor(second_innings$chasing_win)
+)
+
+library(dplyr)
+
+calibration_df <- second_innings %>%
+  mutate(
+    prob_bin = cut(
+      win_probability,
+      breaks = seq(0, 1, by = 0.1)
+    )
+  ) %>%
+  group_by(prob_bin) %>%
+  summarise(
+    mean_pred = mean(win_probability),
+    actual_win = mean(chasing_win)
+  )
+
+ggplot(
+  calibration_df,
+  aes(mean_pred, actual_win)
+) +
+
+  geom_point(size = 3) +
+
+  geom_abline(
+    slope = 1,
+    intercept = 0,
+    linetype = "dashed"
+  ) +
+
+  labs(
+    title = "Calibration Plot",
+    x = "Predicted Probability",
+    y = "Observed Win Rate"
+  ) +
+
+  theme_minimal()
+```
+
+```{r}
+write.csv(
+  second_innings,
+  "ipl_match_state_dataset.csv",
+  row.names = FALSE
+)
+```
+
+
+
+```{r}
+library(shiny)
+library(tidyverse)
+library(ggplot2)
+
+# -----------------------------------
+# Load Processed Dataset
+# -----------------------------------
+
+data <- read.csv("ipl_match_state_dataset.csv")
+
+# -----------------------------------
+# UI
+# -----------------------------------
+
+ui <- fluidPage(
+
+  titlePanel("IPL Win Probability Dashboard"),
+
+  sidebarLayout(
+
+    sidebarPanel(
+
+      selectInput(
+        "match_id",
+        "Select Match",
+        choices = unique(data$match_id)
+      )
+
+    ),
+
+    mainPanel(
+
+      plotOutput("winProbPlot", height = "600px"),
+
+      br(),
+
+      tableOutput("matchSummary"),
+
+      br(),
+
+      verbatimTextOutput("matchResult")
+
+    )
+  )
+)
+
+# -----------------------------------
+# SERVER
+# -----------------------------------
+
+server <- function(input, output) {
+
+  # Reactive selected match
+  selected_match <- reactive({
+
+    data %>%
+      filter(match_id == input$match_id)
+
+  })
+
+  # -----------------------------------
+  # Win Probability Plot
+  # -----------------------------------
+
+  output$winProbPlot <- renderPlot({
+
+    req(nrow(selected_match()) > 0)
+
+    ggplot(
+      selected_match(),
+      aes(
+        x = ball_number,
+        y = win_probability
+      )
+    ) +
+
+      # Main probability line
+      geom_line(
+        linewidth = 1.2,
+        color = "blue"
+      ) +
+
+      # Smoothed trend
+      geom_smooth(
+        se = FALSE,
+        linewidth = 1,
+        color = "black",
+        linetype = "dashed"
+      ) +
+
+      # Wickets
+      geom_point(
+        data = selected_match() %>%
+          filter(wicket == 1),
+
+        aes(
+          x = ball_number,
+          y = win_probability
+        ),
+
+        color = "red",
+        size = 3
+      ) +
+
+      # Fours
+      geom_point(
+        data = selected_match() %>%
+          filter(runs_of_bat == 4),
+
+        aes(
+          x = ball_number,
+          y = win_probability
+        ),
+
+        color = "green",
+        size = 2
+      ) +
+
+      # Sixes
+      geom_point(
+        data = selected_match() %>%
+          filter(runs_of_bat == 6),
+
+        aes(
+          x = ball_number,
+          y = win_probability
+        ),
+
+        color = "purple",
+        size = 3
+      ) +
+
+      ylim(0, 1) +
+
+      labs(
+
+        title = paste(
+          first(selected_match()$batting_team),
+          "vs",
+          first(selected_match()$bowling_team)
+        ),
+
+        subtitle =
+          "Blue = Win Probability | Red = Wickets | Green = Fours | Purple = Sixes",
+
+        x = "Ball Number",
+
+        y = "Win Probability"
+
+      ) +
+
+      theme_minimal(base_size = 14)
+
+  })
+
+  # -----------------------------------
+  # Match Summary Table
+  # -----------------------------------
+
+  output$matchSummary <- renderTable({
+
+    req(nrow(selected_match()) > 0)
+
+    selected_match() %>%
+      summarise(
+
+        Batting_Team = first(batting_team),
+
+        Bowling_Team = first(bowling_team),
+
+        Target = first(target),
+
+        Final_Score = max(current_score),
+
+        Final_Probability = round(
+          last(win_probability),
+          3
+        )
+
+      )
+
+  })
+
+  # -----------------------------------
+  # Match Result Text
+  # -----------------------------------
+
+  output$matchResult <- renderText({
+
+    req(nrow(selected_match()) > 0)
+
+    final_prob <- last(selected_match()$win_probability)
+
+    if(final_prob > 0.5) {
+
+      paste(
+        "Prediction: Chasing team had a HIGH probability of winning (",
+        round(final_prob * 100, 1),
+        "% )"
+      )
+
+    } else {
+
+      paste(
+        "Prediction: Bowling team had a HIGH probability of defending (",
+        round((1 - final_prob) * 100, 1),
+        "% )"
+      )
+
+    }
+
+  })
+
+}
+
+# -----------------------------------
+# RUN APP
+# -----------------------------------
+
+shinyApp(ui = ui, server = server)
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
